@@ -308,6 +308,8 @@ import com.starrocks.thrift.TGetTabletMetadataRequest;
 import com.starrocks.thrift.TGetTabletMetadataResponse;
 import com.starrocks.thrift.TGetTabletScheduleRequest;
 import com.starrocks.thrift.TGetTabletScheduleResponse;
+import com.starrocks.thrift.TGetTabletsReadByQueriesRequest;
+import com.starrocks.thrift.TGetTabletsReadByQueriesResponse;
 import com.starrocks.thrift.TGetTaskInfoResult;
 import com.starrocks.thrift.TGetTaskRunInfoResult;
 import com.starrocks.thrift.TGetTasksParams;
@@ -3843,6 +3845,16 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             status.addToError_msgs("only support temporary_table_only options now");
             response.setStatus(status);
         }
+        return response;
+    }
+
+    @Override
+    public TGetTabletsReadByQueriesResponse getTabletsReadByQueries(TGetTabletsReadByQueriesRequest request)
+            throws TException {
+        TGetTabletsReadByQueriesResponse response = new TGetTabletsReadByQueriesResponse();
+        response.setTablet_ids(new ArrayList<>(
+                QeProcessorImpl.INSTANCE.getTabletsReadByQueries(new HashSet<>(request.getTablet_ids()))));
+        response.setStatus(new TStatus(TStatusCode.OK));
         return response;
     }
 

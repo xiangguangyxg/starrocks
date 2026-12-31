@@ -63,10 +63,14 @@ public class NormalBackendSelector implements BackendSelector {
     @Override
     public void computeScanRangeAssignment() throws StarRocksException {
         HashMap<TNetworkAddress, Long> assignedRowCountPerHost = Maps.newHashMap();
+        List<TScanRangeLocations> locations = this.locations;
         // sort the scan ranges by row count
         // only sort the scan range when it is load job
         // but when there are too many scan ranges, we will not sort them since performance issue
         if (locations.size() < 10240 && !locations.isEmpty() && isEnableScheduleByRowCnt(locations.get(0))) {
+            // Sort a copy: the list belongs to the scan node, and QeProcessorImpl#getTabletsReadByQueries reads it
+            // from another thread.
+            locations = new ArrayList<>(locations);
             locations.sort((lhs, rhs) -> Long.compare(
                     rhs.getScan_range().getInternal_scan_range().getRow_count(),
                     lhs.getScan_range().getInternal_scan_range().getRow_count()));

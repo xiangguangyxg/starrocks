@@ -1888,6 +1888,8 @@ public class Config extends ConfigBase {
 
     /**
      * The retention time for partition dropped by insert overwrite/mv rewrite/partition ttl etc.
+     * Also the minimum retention time for the tablets replaced by a tablet split or merge, which are kept longer while
+     * running queries read them.
      */
     @ConfField(mutable = true)
     public static long partition_recycle_retention_period_secs = 30 * 60L; // 30mins

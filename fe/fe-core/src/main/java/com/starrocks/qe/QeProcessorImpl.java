@@ -45,6 +45,9 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.connector.iceberg.IcebergEncryption;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
+import com.starrocks.planner.AbstractOlapTableScanNode;
+import com.starrocks.planner.CacheStatsScanNode;
+import com.starrocks.planner.ScanNode;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.qe.scheduler.slot.LogicalSlot;
 import com.starrocks.thrift.TBatchReportExecStatusParams;
@@ -56,6 +59,7 @@ import com.starrocks.thrift.TReportExecStatusParams;
 import com.starrocks.thrift.TReportExecStatusResult;
 import com.starrocks.thrift.TReportFragmentFinishParams;
 import com.starrocks.thrift.TReportFragmentFinishResponse;
+import com.starrocks.thrift.TScanRangeLocations;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TUniqueId;
@@ -64,10 +68,12 @@ import org.apache.logging.log4j.Logger;
 
 import java.time.Instant;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -180,6 +186,48 @@ public final class QeProcessorImpl implements QeProcessor, MemoryTrackable {
                 LOG.info("deregister query id = {}", DebugUtil.printId(queryId));
             }
         }
+    }
+
+    /**
+     * Returns those of {@code tabletIds} that a query running on this FE reads. A query counts until its deadline, so
+     * an entry that is never unregistered does not count forever.
+     */
+    public Set<Long> getTabletsReadByQueries(Set<Long> tabletIds) {
+        long now = System.currentTimeMillis();
+        Set<Long> result = new HashSet<>();
+        for (QueryInfo info : coordinatorMap.values()) {
+            if (!(info.getCoord() instanceof DefaultCoordinator coord) || now > getDeadlineMs(info, coord)) {
+                continue;
+            }
+            for (ScanNode scanNode : coord.getScanNodes()) {
+                // Only these read tablets. Asking a connector's scan node for its scan ranges would consume them.
+                if (!(scanNode instanceof AbstractOlapTableScanNode || scanNode instanceof CacheStatsScanNode)) {
+                    continue;
+                }
+                for (TScanRangeLocations locations : scanNode.getScanRangeLocations(0)) {
+                    long tabletId = locations.getScan_range().getInternal_scan_range().getTablet_id();
+                    if (tabletIds.contains(tabletId)) {
+                        result.add(tabletId);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * The latest time the query can still run: its timeout, plus the time it may wait in the query queue. Neither the
+     * connect context nor its warehouse is consulted: the context can already belong to the next statement of the
+     * session, and the warehouse can be dropped.
+     */
+    private static long getDeadlineMs(QueryInfo info, DefaultCoordinator coord) {
+        long timeoutSecond = (long) coord.getJobSpec().getQueryOptions().getQuery_timeout()
+                + Math.max(GlobalVariable.getQueryQueuePendingTimeoutSecond(), 0);
+        long deadlineMs = info.getStartExecTime() + timeoutSecond * 1000L;
+        // The slot keeps the pending timeout the query was queued with: its warehouse can set its own, and it may have
+        // been lowered since.
+        LogicalSlot slot = coord.getSlot();
+        return slot == null ? deadlineMs : Math.max(deadlineMs, slot.getExpiredAllocatedTimeMs());
     }
 
     @Override

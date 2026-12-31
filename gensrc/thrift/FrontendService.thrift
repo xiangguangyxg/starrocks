@@ -2238,6 +2238,17 @@ struct TListSessionsResponse {
     2: optional list<TSessionInfo> sessions;
 }
 
+// The leader asks which of the tablets it is about to drop are still being read.
+struct TGetTabletsReadByQueriesRequest {
+    1: optional list<i64> tablet_ids
+}
+
+struct TGetTabletsReadByQueriesResponse {
+    1: optional Status.TStatus status
+    // The requested tablets that a query running on this FE reads.
+    2: optional list<i64> tablet_ids
+}
+
 struct TListConnectionRequest {
     1: optional TAuthInfo auth_info;
     2: optional string for_user;
@@ -2755,6 +2766,8 @@ service FrontendService {
 
     TListSessionsResponse listSessions(1: TListSessionsRequest request)
     TGetTemporaryTablesInfoResponse getTemporaryTablesInfo(1: TGetTemporaryTablesInfoRequest request)
+
+    TGetTabletsReadByQueriesResponse getTabletsReadByQueries(1: optional TGetTabletsReadByQueriesRequest request)
 
     TListConnectionResponse listConnections(1: TListConnectionRequest request)
 

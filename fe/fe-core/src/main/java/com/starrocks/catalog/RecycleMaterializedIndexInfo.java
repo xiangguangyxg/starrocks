@@ -23,6 +23,8 @@ import com.starrocks.server.GlobalStateMgr;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.List;
+
 /**
  * A superseded materialized index scheduled for removal by the {@link CatalogRecycleBin} (e.g. the old
  * index retired by a tablet split/merge, issue #75993). This record only carries the index's
@@ -75,6 +77,21 @@ public class RecycleMaterializedIndexInfo {
 
     public long getIndexId() {
         return indexId;
+    }
+
+    /** The ids of the index's tablets; empty if the index, its partition or its table is not in the catalog. */
+    public List<Long> getTabletIds() {
+        Locker locker = new Locker();
+        locker.lockTableWithIntensiveDbLock(dbId, tableId, LockType.READ);
+        try {
+            Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(dbId, tableId);
+            PhysicalPartition physicalPartition = table instanceof OlapTable olapTable
+                    ? olapTable.getPhysicalPartition(physicalPartitionId) : null;
+            MaterializedIndex index = physicalPartition == null ? null : physicalPartition.getIndex(indexId);
+            return index == null ? List.of() : index.getTablets().stream().map(Tablet::getId).toList();
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(dbId, tableId, LockType.READ);
+        }
     }
 
     /**

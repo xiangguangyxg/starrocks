@@ -438,7 +438,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 秒
 - 是否可变: Yes
-- 描述: 被 INSERT OVERWRITE、物化视图刷新操作或分区 TTL（`partition_live_number`、`partition_ttl`、`partition_retention_condition`）删除的分区，其元数据的保留时间。请注意，此类元数据无法通过执行 RECOVER 恢复。
+- 描述: 被 INSERT OVERWRITE、物化视图刷新操作或分区 TTL（`partition_live_number`、`partition_ttl`、`partition_retention_condition`）删除的分区，其元数据的保留时间。请注意，此类元数据无法通过执行 RECOVER 恢复。在存算分离集群中，Tablet 分裂或合并后，被替换的旧 Tablet 也至少保留这么长时间。如果分裂或合并前发起的查询仍在读取这些 Tablet，则继续保留，单个查询最多延长到其自身超时为止（含排队等待时间）。
 - 引入版本: v3.5.9
 
 ### `recover_with_empty_tablet`

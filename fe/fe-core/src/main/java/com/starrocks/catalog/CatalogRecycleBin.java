@@ -74,6 +74,7 @@ import com.starrocks.persist.proto.RecycleDatabaseInfoPB;
 import com.starrocks.persist.proto.RecycleMaterializedIndexInfoPB;
 import com.starrocks.persist.proto.RecyclePartitionInfoPB;
 import com.starrocks.persist.proto.RecycleTableInfoPB;
+import com.starrocks.qe.RunningQueryTablets;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.thrift.TStorageMedium;
@@ -86,8 +87,10 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -324,10 +327,10 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
 
     // Erase parked indexes whose retention (reusing partition_recycle_retention_period_secs, floored
     // to a positive value so an entry is never immediately erasable before its recycle is durable) has
-    // elapsed. info.delete() detaches the index from its live partition and drops its tablets from the
-    // inverted index; the now-unreferenced shards are then reclaimed per-shard by StarMgrMetaSyncer,
-    // still gated by cluster-snapshot safety. The snapshot check here mirrors that gate so we don't
-    // drop tablets a snapshot still needs.
+    // elapsed and that no running query reads any more. info.delete() detaches the index from its live
+    // partition and drops its tablets from the inverted index; the now-unreferenced shards are then
+    // reclaimed per-shard by StarMgrMetaSyncer, still gated by cluster-snapshot safety. The snapshot
+    // check here mirrors that gate so we don't drop tablets a snapshot still needs.
     //
     // delete() takes the table write lock, and the established lock order is catalog-lock -> recycle-bin
     // monitor (e.g. recyclePartition / recycleMaterializedIndex run under a catalog lock). So we must
@@ -351,14 +354,22 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
                     continue;
                 }
                 erasable.add(info);
-                if (erasable.size() >= Config.catalog_recycle_bin_erase_max_operations_per_cycle) {
-                    break;
-                }
             }
+        }
+        // Asked last, when no other gate holds these generations: no new query is planned on them then.
+        erasable = excludeReadByRunningQueries(erasable);
+        // Applied only now, so that held generations do not use up the budget of a cycle.
+        int maxOperations = Math.max(Config.catalog_recycle_bin_erase_max_operations_per_cycle, 1);
+        if (erasable.size() > maxOperations) {
+            erasable = new ArrayList<>(erasable.subList(0, maxOperations));
         }
 
         for (RecycleMaterializedIndexInfo info : erasable) {
             long indexId = info.getIndexId();
+            // Asking the other FEs may have taken long enough for this node to lose its leadership.
+            if (isRunning() && !isCapturedLeaseValid()) {
+                return;
+            }
             try {
                 info.delete();
             } catch (Exception e) {
@@ -376,6 +387,50 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
             LOG.info("Erased materialized index {} from recycle bin. dbId: {} tableId: {}", indexId,
                     info.getDbId(), info.getTableId());
         }
+    }
+
+    /**
+     * Returns the generations of {@code candidates} whose tablets no running query reads, or none of them if an alive FE
+     * cannot tell. A query planned before the reshard opens the old tablets while it runs, which can be long after the
+     * retention elapsed. Takes table locks and calls the other FEs, so it must not run under the recycle-bin monitor.
+     */
+    private static List<RecycleMaterializedIndexInfo> excludeReadByRunningQueries(
+            List<RecycleMaterializedIndexInfo> candidates) {
+        if (candidates.isEmpty()) {
+            return candidates;
+        }
+        Map<RecycleMaterializedIndexInfo, List<Long>> tabletsOfCandidates = new LinkedHashMap<>();
+        Set<Long> tabletIds = new HashSet<>();
+        for (RecycleMaterializedIndexInfo info : candidates) {
+            List<Long> tablets = info.getTabletIds();
+            tabletsOfCandidates.put(info, tablets);
+            tabletIds.addAll(tablets);
+        }
+        if (tabletIds.isEmpty()) {
+            return candidates;
+        }
+        Set<Long> readTabletIds;
+        try {
+            readTabletIds = RunningQueryTablets.find(tabletIds);
+        } catch (Exception e) {
+            LOG.warn("Keep {} expired materialized indexes in recycle bin: failed to find the tablets that running "
+                    + "queries read", candidates.size(), e);
+            return new ArrayList<>();
+        }
+        List<RecycleMaterializedIndexInfo> unread = new ArrayList<>();
+        List<Long> readIndexIds = new ArrayList<>();
+        tabletsOfCandidates.forEach((info, tablets) -> {
+            if (Collections.disjoint(tablets, readTabletIds)) {
+                unread.add(info);
+            } else {
+                readIndexIds.add(info.getIndexId());
+            }
+        });
+        if (!readIndexIds.isEmpty()) {
+            LOG.info("Keep {} expired materialized indexes in recycle bin while running queries read them: {}",
+                    readIndexIds.size(), readIndexIds.subList(0, Math.min(readIndexIds.size(), 10)));
+        }
+        return unread;
     }
 
     public void replayEraseMaterializedIndex(RecycleMaterializedIndexInfo info) {
