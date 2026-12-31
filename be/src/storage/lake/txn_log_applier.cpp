@@ -560,13 +560,6 @@ public:
         }
         _metadata->clear_sstable_meta();
         _builder.clear_primary_index_needs_rebuild();
-        // The rebuild is the first change a multi-statement write makes, so the state recovery rolls back to includes
-        // it, whether the load that rebuilds the index succeeds or not: the snapshot taken before would hand the
-        // sstables an earlier transaction of this publish replaced to vacuum again, and lose track of the ones
-        // discarded here.
-        if (_before_batch != nullptr) {
-            _before_batch->CopyFrom(*_metadata);
-        }
         handle_failure();
         return Status::OK();
     }
@@ -673,20 +666,26 @@ public:
         // cannot see any part of the batch whichever flag the failure raised. Roll back to the state before the
         // batch, recover from it, and apply the whole batch again. The rollback needs a snapshot because a
         // failed attempt also writes to _metadata directly: del stats, schema, and column-mode partial updates.
+        //
+        // The index is prepared before the snapshot, so that the snapshot includes a rebuild of the index: the rebuild
+        // hands the sstables of the index to vacuum whether the batch applies or not. A load of the index that needs
+        // recovery recovers as a failed write does.
+        auto ret = prepare_primary_index();
+        std::unique_ptr<TabletMetadata> before_batch;
         if (config::enable_primary_key_recover) {
-            _before_batch = std::make_unique<TabletMetadata>(*_metadata);
+            before_batch = std::make_unique<TabletMetadata>(*_metadata);
         }
-        auto ret = batch_apply_write_logs(txn_logs);
-        if (_before_batch != nullptr && need_recover(ret)) {
+        if (ret.ok()) {
+            ret = batch_apply_write_logs(txn_logs);
+        }
+        if (before_batch != nullptr && need_recover(ret)) {
             LOG(WARNING) << "Batch apply needs recover, tablet_id: " << _tablet.id() << " status: " << ret;
-            _metadata->CopyFrom(*_before_batch);
-            _before_batch.reset();
+            _metadata->CopyFrom(*before_batch);
             _builder.reset_pending_rowset_for_recover();
             RETURN_IF_ERROR(recover());
             _builder.set_recover_flag(RecoverFlag::OK);
             ret = batch_apply_write_logs(txn_logs);
         }
-        _before_batch.reset();
         return ret;
     }
 
@@ -1256,8 +1255,6 @@ private:
     // True when this publish loaded the primary index and rebuilt rows from segments; commit() then waits for
     // the async flushes of that rebuild, so the next load does not rebuild the same rows.
     bool _index_rebuilt = false;
-    // The metadata before a multi-statement write, which recovery rolls back to; null outside one.
-    std::unique_ptr<TabletMetadata> _before_batch;
     // True when the transaction is a lake replication type (has tablet_metadata in op_replication).
     bool _is_lake_replication = false;
     // Timestamp when prepare_primary_index was first called (for publish SST logging)
