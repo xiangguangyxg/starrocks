@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <unordered_set>
 #include <vector>
 
@@ -416,6 +417,13 @@ public:
             std::pair<std::vector<LoadedSegment>, std::vector<LoadedSegment>>* not_used_segments,
             const std::unordered_set<int>* skip_segment_idxs = nullptr, OlapReaderStatistics* open_stats = nullptr);
 
+    // Positions in segment_metas() of the segments a load of this Rowset found missing and skipped
+    // (experimental_lake_ignore_lost_segment). A segment served from the cache is not missing.
+    std::set<int32_t> lost_segment_positions() const {
+        std::lock_guard<std::mutex> lg(_lost_segments_mutex);
+        return _lost_segments;
+    }
+
     int64_t tablet_id() const { return _tablet_id; }
 
     [[nodiscard]] int64_t version() const { return metadata().version(); }
@@ -464,6 +472,14 @@ private:
     // default is 0 means every segment will be used.
     // only used for compaction
     size_t _compaction_segment_limit;
+    void record_lost_segment(int32_t segment_meta_pos) {
+        std::lock_guard<std::mutex> lg(_lost_segments_mutex);
+        _lost_segments.insert(segment_meta_pos);
+    }
+
+    // See lost_segment_positions(). The subtasks of a parallel compaction can share one Rowset.
+    mutable std::mutex _lost_segments_mutex;
+    std::set<int32_t> _lost_segments;
     // Guards _held_segments: the column-group pass loop is single-threaded, but range-split
     // parallel compaction may share one Rowset instance across subtasks.
     mutable std::mutex _held_segments_mutex;

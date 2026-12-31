@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <unordered_map>
 
 #include "base/debug/trace.h"
 #include "base/phmap/phmap_fwd_decl.h"
@@ -527,22 +528,55 @@ public:
 
     Status check_rebuild_index() {
         if (_rebuild_pindex) {
-            for (const auto& sstable : _metadata->sstable_meta().sstables()) {
-                FileMetaPB file_meta;
-                file_meta.set_name(sstable.filename());
-                file_meta.set_size(sstable.filesize());
-                file_meta.set_shared(sstable.shared());
-                file_meta.set_version(sstable.generation_version());
-                _metadata->mutable_orphan_files()->Add(std::move(file_meta));
-            }
-            _metadata->clear_sstable_meta();
-            _guard.reset(nullptr);
-            _index_entry = nullptr;
-            ASSIGN_OR_RETURN(_index_entry, _tablet.primary_key_mgr()->rebuild_primary_index(
-                                                   _metadata, &_builder, _base_version, _new_version, _guard,
-                                                   _base_metadata, &_index_rebuilt));
+            RETURN_IF_ERROR(rebuild_index());
             _rebuild_pindex = false;
         }
+        return Status::OK();
+    }
+
+    // Hands the sstables of the index to vacuum and drops the index, so that its next load rebuilds it from the rowsets
+    // in _metadata.
+    Status discard_index() {
+        PersistentIndexSstableMetaPB discarded;
+        if (_index_entry != nullptr) {
+            // This publish loaded the index and may have changed it since: sstable_meta is not what it holds.
+            RETURN_IF_ERROR(_index_entry->value().collect_sstables_to_discard(&discarded));
+        } else {
+            discarded.CopyFrom(_metadata->sstable_meta());
+        }
+        std::unordered_map<std::string, const PersistentIndexSstablePB*> persisted;
+        for (const auto& sstable : _metadata->sstable_meta().sstables()) {
+            persisted.emplace(sstable.filename(), &sstable);
+        }
+        for (const auto& sstable : discarded.sstables()) {
+            auto it = persisted.find(sstable.filename());
+            auto* file_meta = _metadata->add_orphan_files();
+            file_meta->set_name(sstable.filename());
+            file_meta->set_size(sstable.filesize());
+            file_meta->set_shared(it != persisted.end() ? it->second->shared() : sstable.shared());
+            // A file this publish added can be in a version an earlier attempt wrote, so it is kept from the base
+            // version on.
+            file_meta->set_version(it != persisted.end() ? it->second->generation_version() : _base_version);
+        }
+        _metadata->clear_sstable_meta();
+        _builder.clear_primary_index_needs_rebuild();
+        // The rebuild is the first change a multi-statement write makes, so the state recovery rolls back to includes
+        // it, whether the load that rebuilds the index succeeds or not: the snapshot taken before would hand the
+        // sstables an earlier transaction of this publish replaced to vacuum again, and lose track of the ones
+        // discarded here.
+        if (_before_batch != nullptr) {
+            _before_batch->CopyFrom(*_metadata);
+        }
+        handle_failure();
+        return Status::OK();
+    }
+
+    // Hands the sstables of the index to vacuum and rebuilds the index from the rowsets in _metadata.
+    Status rebuild_index() {
+        RETURN_IF_ERROR(discard_index());
+        ASSIGN_OR_RETURN(_index_entry, _tablet.primary_key_mgr()->rebuild_primary_index(
+                                               _metadata, &_builder, _base_version, _new_version, _guard,
+                                               _base_metadata, &_index_rebuilt));
         return Status::OK();
     }
 
@@ -639,19 +673,20 @@ public:
         // cannot see any part of the batch whichever flag the failure raised. Roll back to the state before the
         // batch, recover from it, and apply the whole batch again. The rollback needs a snapshot because a
         // failed attempt also writes to _metadata directly: del stats, schema, and column-mode partial updates.
-        std::unique_ptr<TabletMetadata> before_batch;
         if (config::enable_primary_key_recover) {
-            before_batch = std::make_unique<TabletMetadata>(*_metadata);
+            _before_batch = std::make_unique<TabletMetadata>(*_metadata);
         }
         auto ret = batch_apply_write_logs(txn_logs);
-        if (before_batch != nullptr && need_recover(ret)) {
+        if (_before_batch != nullptr && need_recover(ret)) {
             LOG(WARNING) << "Batch apply needs recover, tablet_id: " << _tablet.id() << " status: " << ret;
-            _metadata->CopyFrom(*before_batch);
+            _metadata->CopyFrom(*_before_batch);
+            _before_batch.reset();
             _builder.reset_pending_rowset_for_recover();
             RETURN_IF_ERROR(recover());
             _builder.set_recover_flag(RecoverFlag::OK);
             ret = batch_apply_write_logs(txn_logs);
         }
+        _before_batch.reset();
         return ret;
     }
 
@@ -669,6 +704,12 @@ public:
         // away with the LOCAL implementation itself.
         if (_index_entry == nullptr && _has_no_op_apply) {
             RETURN_IF_ERROR(prepare_primary_index());
+        }
+        // A compaction of this publish skipped a lost segment, and the index still holds the entries of its rows. Drop
+        // the index instead of committing it, so that the next load rebuilds it from the rowsets on a BE of any version:
+        // a marker left in the metadata would not survive a publish on a BE that does not know the field.
+        if (_builder.primary_index_needs_rebuild()) {
+            RETURN_IF_ERROR(discard_index());
         }
 
         // Must call `commit` before `finalize`,
@@ -716,6 +757,8 @@ private:
         // rebuild delvec and pk index
         LakePrimaryKeyRecover recover(&_builder, &_tablet, _metadata);
         RETURN_IF_ERROR(recover.recover());
+        // Recovery rebuilds the index from the rowsets, which hold no row of a lost segment.
+        _builder.clear_primary_index_needs_rebuild();
         LOG(INFO) << "Primary Key recover finish, tablet_id: " << _tablet.id() << " base_ver: " << _base_version;
         return Status::OK();
     }
@@ -739,11 +782,25 @@ private:
 
     // We call `prepare_primary_index` only when first time we apply `write_log` or `compaction_log`, instead of
     // in `TxnLogApplier.init`, because we have to build primary index after apply `schema_change_log` finish.
+    //
+    // An index that a lost segment left with stale entries is rebuilt here, before its next use: a load skipped the
+    // segment, or a compaction applied earlier in this publish did.
     Status prepare_primary_index() {
+        if (_builder.primary_index_needs_rebuild()) {
+            LOG(INFO) << "Rebuild the primary key index marked for it, tablet_id: " << _tablet.id()
+                      << " base_ver: " << _base_version;
+            RETURN_IF_ERROR(rebuild_index());
+            _publish_begin_time = UnixMillis();
+        }
         if (_index_entry == nullptr) {
             ASSIGN_OR_RETURN(_index_entry, _tablet.primary_key_mgr()->prepare_primary_index(
                                                    _metadata, &_builder, _base_version, _new_version, _guard,
                                                    _base_metadata, &_index_rebuilt));
+            if (_index_entry->value().skipped_lost_segment()) {
+                LOG(WARNING) << "The primary key index load skipped a lost segment, rebuild the index, tablet_id: "
+                             << _tablet.id() << " base_ver: " << _base_version;
+                RETURN_IF_ERROR(rebuild_index());
+            }
             // Reset publish SST stats so we only count SSTs flushed during this publish session
             _index_entry->value().reset_publish_sst_stats();
             _publish_begin_time = UnixMillis();
@@ -1199,6 +1256,8 @@ private:
     // True when this publish loaded the primary index and rebuilt rows from segments; commit() then waits for
     // the async flushes of that rebuild, so the next load does not rebuild the same rows.
     bool _index_rebuilt = false;
+    // The metadata before a multi-statement write, which recovery rolls back to; null outside one.
+    std::unique_ptr<TabletMetadata> _before_batch;
     // True when the transaction is a lake replication type (has tablet_metadata in op_replication).
     bool _is_lake_replication = false;
     // Timestamp when prepare_primary_index was first called (for publish SST logging)

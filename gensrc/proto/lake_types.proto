@@ -538,6 +538,9 @@ message TxnLogPB {
         optional bool range_split_upper_inclusive = 18;
         // Unix seconds when base compaction was selected; absent for cumulative compaction.
         optional int64 base_compaction_time = 52;
+        // A segment of the input rowsets was lost and skipped (experimental_lake_ignore_lost_segment), so the output
+        // lacks its rows. Set for primary key tables only.
+        optional bool ignored_lost_segment = 50;
     }
 
     // Parallel compaction operation: contains multiple subtask compaction results.

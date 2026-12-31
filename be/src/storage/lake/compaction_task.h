@@ -132,6 +132,9 @@ protected:
 
     int64_t _txn_id;
     VersionedTablet _tablet;
+    // Whether the compaction read an input segment as lost (experimental_lake_ignore_lost_segment).
+    bool skipped_lost_segment() const;
+
     std::vector<std::shared_ptr<Rowset>> _input_rowsets;
     // Snapshot of config::lake_compaction_hold_input_segments, taken once at the top of execute().
     // The config is mutable, and every phase of the task must agree on it: a flip mid-task would

@@ -692,12 +692,14 @@ TEST_F(LakeRowsetTest, test_load_segments_ignore_lost_segment) {
         config::experimental_lake_ignore_lost_segment = true;
         DeferOp reset([] { config::experimental_lake_ignore_lost_segment = false; });
 
+        EXPECT_TRUE(rowset->lost_segment_positions().empty());
         std::vector<SegmentPtr> segments;
         ASSERT_OK(rowset->load_segments(&segments, false));
         ASSERT_EQ(segments.size(), static_cast<size_t>(rowset->num_segments()));
         EXPECT_NE(segments[0], nullptr);
         EXPECT_EQ(segments[1], nullptr);
         EXPECT_NE(segments[2], nullptr);
+        EXPECT_EQ(std::set<int32_t>{1}, rowset->lost_segment_positions());
 
         // The delvec iterator builder (the PK rebuild path) must not crash on the null slot and must
         // keep the same positional alignment: the lost segment yields a null iterator in its own slot.
@@ -3310,6 +3312,31 @@ TEST_F(LakeRowsetTest, test_segments_stops_after_cancel) {
     cancelled.store(false);
     ASSIGN_OR_ABORT(auto segments, rowset->segments(lake_io_opts, nullptr, &cancelled));
     ASSERT_EQ(3, segments.size());
+}
+
+// A segment served from the metadata cache is not lost, although its file is gone.
+TEST_F(LakeRowsetTest, test_cached_segment_of_a_missing_file_is_not_lost) {
+    create_rowsets_for_testing();
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    _tablet_mgr->metacache()->prune();
+    std::vector<SegmentPtr> cached;
+    auto warm = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
+    ASSERT_OK(warm->load_segments(&cached, true));
+    ASSERT_OK(FileSystem::Default()->delete_file(_tablet_mgr->segment_location(
+            _tablet_metadata->id(), _tablet_metadata->rowsets(0).segment_metas(1).filename())));
+
+    auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
+    std::vector<SegmentPtr> segments;
+    ASSERT_OK(rowset->load_segments(&segments, true));
+    ASSERT_EQ(3, segments.size());
+    EXPECT_NE(nullptr, segments[1]);
+    EXPECT_TRUE(rowset->lost_segment_positions().empty());
+
+    segments.clear();
+    cached.clear();
+    _tablet_mgr->metacache()->prune();
+    ASSERT_OK(rowset->load_segments(&segments, true));
+    EXPECT_EQ(std::set<int32_t>{1}, rowset->lost_segment_positions());
 }
 
 // segments() returns a rowset's segments in metadata order, also when the parallel load runs a refused submit at once,

@@ -381,6 +381,22 @@ bool has_shared_files(const TabletMetadataPB& metadata) {
     return false;
 }
 
+void record_shared_sst_orphan(const PersistentIndexSstablePB& sst, TabletMetadataPB* tablet) {
+    auto* orphan = tablet->add_orphan_files();
+    orphan->set_name(sst.filename());
+    orphan->set_size(sst.filesize());
+    orphan->set_encryption_meta(sst.encryption_meta());
+    orphan->set_shared(true);
+    const int64_t generation = sst.generation_version();
+    orphan->set_version(generation > 0 && generation <= tablet->version() ? generation : 0);
+}
+
+void drop_index_sstables(const TabletMetadataPB& flushed, bool take_over, TabletMetadataPB* tablet) {
+    tablet->clear_sstable_meta();
+    if (!take_over) return;
+    for (const auto& sst : flushed.sstable_meta().sstables()) record_shared_sst_orphan(sst, tablet);
+}
+
 StatusOr<TabletRangePB> intersect_range(const TabletRangePB& lhs_pb, const TabletRangePB& rhs_pb) {
     TabletRange lhs;
     RETURN_IF_ERROR(lhs.from_proto(lhs_pb));

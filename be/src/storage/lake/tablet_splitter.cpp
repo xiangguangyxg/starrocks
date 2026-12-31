@@ -2342,8 +2342,10 @@ StatusOr<std::unordered_map<int64_t, MutableTabletMetadataPtr>> split_tablet(
     // Exactly one required flush, including typed no-split outcomes. Identical
     // fallback must inherit this flushed metadata rather than the input snapshot.
     TEST_SYNC_POINT_CALLBACK("tablet_splitter:pk_flush", nullptr);
-    ASSIGN_OR_RETURN(TabletMetadataPtr old_tablet_metadata,
-                     tablet_manager->primary_key_mgr()->flush_pk_memtable(tablet_metadata, new_version));
+    bool index_needs_rebuild = false;
+    ASSIGN_OR_RETURN(
+            TabletMetadataPtr old_tablet_metadata,
+            tablet_manager->primary_key_mgr()->flush_pk_memtable(tablet_metadata, new_version, &index_needs_rebuild));
     if (status.ok() && !is_external_boundaries && separate_sort) {
         status = get_tablet_split_ranges_from_pk_index_impl(tablet_manager, old_tablet_metadata,
                                                             splitting_tablet.new_tablet_ids_size(), &split_ranges,
@@ -2354,6 +2356,7 @@ StatusOr<std::unordered_map<int64_t, MutableTabletMetadataPtr>> split_tablet(
         }
     }
     if (!status.ok() && !can_fallback_identical(status)) return status;
+    std::unordered_map<int64_t, MutableTabletMetadataPtr> new_metadatas;
     if (!status.ok()) {
         if (is_external_boundaries) {
             g_tablet_reshard_split_external_boundaries_fallback_total << 1;
@@ -2368,13 +2371,25 @@ StatusOr<std::unordered_map<int64_t, MutableTabletMetadataPtr>> split_tablet(
         }
         auto new_tablet_metadata = make_identical_new_tablet_metadata(
                 old_tablet_metadata, splitting_tablet.new_tablet_ids(0), new_version, txn_info);
-        std::unordered_map<int64_t, MutableTabletMetadataPtr> new_metadatas;
         new_metadatas.emplace(new_tablet_metadata->id(), std::move(new_tablet_metadata));
-        return new_metadatas;
+    } else {
+        ASSIGN_OR_RETURN(new_metadatas,
+                         build_new_tablets_from_split_ranges(old_tablet_metadata, splitting_tablet, new_version,
+                                                             txn_info, split_ranges, ownership, prunable, emission));
     }
-
-    return build_new_tablets_from_split_ranges(old_tablet_metadata, splitting_tablet, new_version, txn_info,
-                                               split_ranges, ownership, prunable, emission);
+    // The flushed sstables hold entries of rows that are gone, and a marker for a rebuild would not survive a publish
+    // on a BE that does not know it. So the new tablets carry none of them, and rebuild the index from their rowsets on
+    // their first load, on a BE of any version.
+    if (index_needs_rebuild) {
+        LOG(WARNING) << "The primary key index flush before the split of tablet " << old_tablet_metadata->id()
+                     << " skipped a lost segment, the new tablets rebuild the index, txn_id: " << txn_info.txn_id();
+        for (auto& [tablet_id, metadata] : new_metadatas) {
+            tablet_reshard_helper::drop_index_sstables(*old_tablet_metadata,
+                                                       /*take_over=*/tablet_id == splitting_tablet.new_tablet_ids(0),
+                                                       metadata.get());
+        }
+    }
+    return new_metadatas;
 }
 
 } // namespace starrocks::lake

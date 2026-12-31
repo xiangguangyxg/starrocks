@@ -968,6 +968,7 @@ StatusOr<ChunkIteratorPtr> Rowset::get_segment_iterator_with_schema(int index, c
         if (segment_or.status().is_not_found() && config::experimental_lake_ignore_lost_segment) {
             // A null iterator, as get_each_segment_iterator() leaves for a lost segment.
             LOG(WARNING) << "Ignored lost segment " << segment_meta.filename();
+            record_lost_segment(index);
             return ChunkIteratorPtr{};
         }
         return segment_or.status().clone_and_prepend(
@@ -1428,6 +1429,7 @@ StatusOr<SegmentPtr> Rowset::load_segment_at(int32_t segment_meta_pos, const Lak
                                                 lake_io_opts.fill_metadata_cache, _tablet_schema, stats);
     if (segment_or.status().is_not_found() && config::experimental_lake_ignore_lost_segment) {
         LOG(WARNING) << "Ignored lost segment " << segment_info.path;
+        record_lost_segment(segment_meta_pos);
         return SegmentPtr();
     }
     if (!segment_or.ok()) {
@@ -1539,6 +1541,7 @@ Status Rowset::load_segments(std::vector<LoadedSegment>* segments, SegmentReadOp
             }
         } else if (segment_or.status().is_not_found() && ignore_lost_segment) {
             LOG(WARNING) << "Ignored lost segment " << seg_name;
+            record_lost_segment(meta_pos);
             // Keep the segment vector positionally aligned with metadata: leave a nullptr placeholder
             // for the lost segment instead of dropping it (mirrors the metadata-filter skip above).
             // Callers index the result by segment position (to derive rssid) and assert

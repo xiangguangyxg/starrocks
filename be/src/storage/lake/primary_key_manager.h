@@ -269,7 +269,13 @@ public:
     // exclusion between publish_resharding_tablet and publish_version, so
     // the cached _data_version cannot advance past metadata->version()
     // during this call.
-    StatusOr<TabletMetadataPtr> flush_pk_memtable(const TabletMetadataPtr& metadata, int64_t generation_version);
+    //
+    // |index_needs_rebuild| is set when the index load skipped a lost segment
+    // (experimental_lake_ignore_lost_segment): the returned sstables then hold entries of rows that are gone, so the
+    // caller must not carry them into a new tablet, which rebuilds the index from its rowsets instead. Without it, such
+    // a flush fails.
+    StatusOr<TabletMetadataPtr> flush_pk_memtable(const TabletMetadataPtr& metadata, int64_t generation_version,
+                                                  bool* index_needs_rebuild = nullptr);
 
     // |base_metadata|, |index_rebuilt|: as for prepare_primary_index().
     StatusOr<IndexEntry*> rebuild_primary_index(const TabletMetadataPtr& metadata, MetaFileBuilder* builder,

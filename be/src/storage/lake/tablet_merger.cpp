@@ -1368,23 +1368,15 @@ PersistentIndexSstablePB materialize_sstable(const MergePlan& plan, const Classi
 // An sstable the merged tablet does not carry is recorded once as its shared orphan. The sstables a source already had
 // are still referenced by the source's new metadata, so vacuum leaves them to the shared-file cleanup, which also
 // reclaims any sstable the merge's own flush wrote: nothing references those.
-void record_shared_sst_orphan(const PersistentIndexSstablePB& sst, TabletMetadataPB* target) {
-    auto* orphan = target->add_orphan_files();
-    orphan->set_name(sst.filename());
-    orphan->set_size(sst.filesize());
-    orphan->set_encryption_meta(sst.encryption_meta());
-    orphan->set_shared(true);
-    const int64_t generation = sst.generation_version();
-    orphan->set_version(generation > 0 && generation <= target->version() ? generation : 0);
-}
-
+//
 // The fallback: no source sstable is carried over, and each one is recorded once as a shared orphan of the merged
 // tablet.
 void drop_source_sstables(const std::vector<TabletMetadataPtr>& sources, TabletMetadataPB* target) {
     g_tablet_reshard_merge_index_rebuild_total << 1;
     target->clear_sstable_meta();
     for (const auto& source : sources) {
-        for (const auto& sst : source->sstable_meta().sstables()) record_shared_sst_orphan(sst, target);
+        for (const auto& sst : source->sstable_meta().sstables())
+            tablet_reshard_helper::record_shared_sst_orphan(sst, target);
     }
 }
 
@@ -1598,11 +1590,15 @@ Status merge_sstables(TabletManager* tablet_manager, MergePlan* plan) {
         return Status::OK();
     });
     std::vector<TabletMetadataPtr> flushed = plan->sources;
-    for (auto& source : flushed) {
+    std::vector<bool> stale(flushed.size(), false);
+    for (size_t s = 0; s < flushed.size(); ++s) {
         bool skip_source_flush = false;
         FAIL_POINT_TRIGGER_EXECUTE(skip_lake_pk_index_merge_source_flush, { skip_source_flush = true; });
         if (skip_source_flush) continue;
-        ASSIGN_OR_RETURN(source, tablet_manager->primary_key_mgr()->flush_pk_memtable(source, target->version()));
+        bool index_needs_rebuild = false;
+        ASSIGN_OR_RETURN(flushed[s], tablet_manager->primary_key_mgr()->flush_pk_memtable(flushed[s], target->version(),
+                                                                                          &index_needs_rebuild));
+        stale[s] = index_needs_rebuild;
     }
     std::vector<ClassifiedSource> classified(flushed.size());
     for (size_t s = 0; s < flushed.size(); ++s) {
@@ -1610,8 +1606,11 @@ Status merge_sstables(TabletManager* tablet_manager, MergePlan* plan) {
         for (const auto& sst : plan->sources[s]->sstable_meta().sstables()) existing.insert(sst.filename());
         // Every sstable the flush returns is classified again, the ones the source already had included; only the ones
         // the flush wrote must also be in the form a flush writes.
+        // Stale entries of a source must not be carried: shifted with its rows, they can name rows of another source.
         std::optional<SstFallback> fallback;
+        if (stale[s]) fallback = SstFallback{"", "skipped a lost segment when its index was flushed"};
         for (const auto& sst : flushed[s]->sstable_meta().sstables()) {
+            if (fallback.has_value()) break;
             if (existing.contains(sst.filename())) continue;
             if (auto problem = sstable_attribution_problem(*plan->sources[s], sst); problem.has_value()) {
                 fallback = SstFallback{sst.filename(), *problem};
@@ -1646,7 +1645,7 @@ Status merge_sstables(TabletManager* tablet_manager, MergePlan* plan) {
         std::set<PageKey> copied_pages;
         for (const auto& c : source.ssts) {
             if (c.left_out) {
-                record_shared_sst_orphan(*c.sst, target);
+                tablet_reshard_helper::record_shared_sst_orphan(*c.sst, target);
             } else {
                 *sstables->Add() = materialize_sstable(*plan, c);
                 if (c.copy_page.has_value() && plan->pinned_pages.contains(*c.copy_page)) {

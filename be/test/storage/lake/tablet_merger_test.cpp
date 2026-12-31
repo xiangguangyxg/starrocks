@@ -64,6 +64,36 @@ protected:
         return value.empty() ? -1 : std::stoll(value);
     }
 
+    // A tablet over [lo, hi) whose index flush skips a lost segment: an sstable holds key 60 at its older row, and the
+    // newer one is lost. Key 10 is not in a lost segment. The index is not cached, so the next flush loads it cold.
+    TabletMetadataPtr source_whose_flush_skips_a_lost_segment(int64_t tablet_id, int lo, int hi) {
+        const int key = lo <= 10 ? 10 : 60;
+        auto source = create_lifecycle_source(tablet_id, lo, hi, key, key * 10, /*include_delete=*/false);
+        CHECK_OK(source.status());
+        auto metadata = std::move(source).value();
+        if (key == 10) {
+            metadata = publish_followup_upsert_delete(tablet_id, metadata->version(), 60, 600, 0, false).value();
+        }
+        metadata = _primary_key_manager->flush_pk_memtable(metadata, metadata->version()).value();
+        CHECK_OK(put_tablet_metadata(metadata));
+        CHECK_GT(metadata->sstable_meta().sstables_size(), 0);
+        metadata = publish_followup_upsert_delete(tablet_id, metadata->version(), 60, 601, 0, false).value();
+        _tablet_manager->prune_metacache();
+        const auto& lost = metadata->rowsets(metadata->rowsets_size() - 1).segment_metas(0).filename();
+        CHECK_OK(fs::delete_file(_tablet_manager->segment_location(tablet_id, lost)));
+        _primary_key_manager->unload_and_remove_primary_index(tablet_id);
+        return metadata;
+    }
+
+    // |tablet| lists every sstable of |source| once, as a shared orphan.
+    static void expect_takes_over_sstables(const TabletMetadataPB& tablet, const TabletMetadataPB& source) {
+        for (const auto& sstable : source.sstable_meta().sstables()) {
+            EXPECT_EQ(1, std::count_if(tablet.orphan_files().begin(), tablet.orphan_files().end(),
+                                       [&](const auto& f) { return f.name() == sstable.filename() && f.shared(); }))
+                    << sstable.filename();
+        }
+    }
+
     struct RepeatedLifecycleResult {
         TabletMetadataPtr metadata;
         std::vector<TabletMetadataPtr> final_sources;
@@ -9495,6 +9525,147 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_source_flush_persists_unflushed
         }
         EXPECT_NE(IndexValue(NullIndexValue), values[1]);
     }
+}
+
+// A compaction of a source skipped a lost segment, which leaves index entries for rows no rowset has. Carried into the
+// merged tablet and shifted with the source's other entries, the entry of key 60 would name the row of key 12 in the
+// other source, and the next upsert of key 60 would delete that row. The publish of the compaction handed the sstables
+// to vacuum, so the flush before the merge rebuilds the index of the source from its rowsets.
+TEST_F(LakeTabletMergerTest, test_tablet_merging_after_a_lossy_compaction_of_a_source) {
+    lake::ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    lake::ConfigResetGuard<int64_t> min_input_guard(&config::lake_pk_compaction_min_input_segments, 1);
+    const int64_t left_id = next_id();
+    const int64_t right_id = next_id();
+    const int64_t target_id = next_id();
+    prepare_tablet_dirs(target_id);
+    ASSIGN_OR_ABORT(auto left, create_lifecycle_source(left_id, 0, 50, 10, 100, /*include_delete=*/false));
+    ASSIGN_OR_ABORT(left, publish_followup_upsert_delete(left_id, left->version(), 11, 110, 0, false));
+    ASSIGN_OR_ABORT(left, publish_followup_upsert_delete(left_id, left->version(), 12, 120, 0, false));
+    ASSIGN_OR_ABORT(auto right, create_lifecycle_source(right_id, 50, 100, 60, 600, /*include_delete=*/false));
+    ASSIGN_OR_ABORT(right, publish_followup_upsert_delete(right_id, right->version(), 61, 610, 0, false));
+    std::unordered_map<int64_t, TabletMetadataPtr> published;
+    {
+        ScopedPkIndexFlush flush;
+        // An sstable holds the entry of key 60, at rowset 1.
+        ASSIGN_OR_ABORT(right, _primary_key_manager->flush_pk_memtable(right, right->version()));
+        ASSERT_OK(put_tablet_metadata(right));
+        ASSERT_GT(right->sstable_meta().sstables_size(), 0);
+        _tablet_manager->prune_metacache();
+        ASSERT_OK(fs::delete_file(
+                _tablet_manager->segment_location(right_id, right->rowsets(0).segment_metas(0).filename())));
+        ASSIGN_OR_ABORT(right, compact_tablet(right_id, right->version(), /*force_base=*/true));
+        ASSERT_EQ(1, right->rowsets_size());
+        EXPECT_EQ(0, right->sstable_meta().sstables_size());
+        ASSERT_EQ(left->version(), right->version());
+        ASSERT_OK(publish_resharding_merge({left, right}, target_id, left->version(), left->version() + 1, next_id(),
+                                           published));
+    }
+    const auto& merged = published.at(target_id);
+    expect_lifecycle_oracle(merged, {{10, 100}, {11, 110}, {12, 120}, {61, 610}}, {60});
+    ASSIGN_OR_ABORT(auto written, publish_followup_upsert_delete(target_id, merged->version(), 60, 6000, 0, false));
+    expect_lifecycle_oracle(written, {{10, 100}, {11, 110}, {12, 120}, {60, 6000}, {61, 610}}, {});
+}
+
+// The flush of a source can be the index load that skips the lost segment, after the merge was planned.
+TEST_F(LakeTabletMergerTest, test_tablet_merging_rebuilds_a_source_index_whose_flush_skipped_a_lost_segment) {
+    lake::ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    const int64_t left_id = next_id();
+    const int64_t right_id = next_id();
+    const int64_t target_id = next_id();
+    prepare_tablet_dirs(target_id);
+    ASSIGN_OR_ABORT(auto left, create_lifecycle_source(left_id, 0, 50, 10, 100, /*include_delete=*/false));
+    ASSIGN_OR_ABORT(left, publish_followup_upsert_delete(left_id, left->version(), 11, 110, 0, false));
+    std::unordered_map<int64_t, TabletMetadataPtr> published;
+    {
+        ScopedPkIndexFlush flush;
+        auto right = source_whose_flush_skips_a_lost_segment(right_id, 50, 100);
+        ASSERT_EQ(left->version(), right->version());
+        ASSERT_OK(publish_resharding_merge({left, right}, target_id, left->version(), left->version() + 1, next_id(),
+                                           published));
+    }
+    const auto& merged = published.at(target_id);
+    EXPECT_EQ(0, merged->sstable_meta().sstables_size());
+    ASSIGN_OR_ABORT(auto written, publish_followup_upsert_delete(target_id, merged->version(), 60, 6000, 0, false));
+    expect_lifecycle_oracle(written, {{10, 100}, {11, 110}, {60, 6000}}, {});
+}
+
+// The flush before a split skips the lost segment. No child carries the stale sstables, so a publish on a BE of any
+// version rebuilds the index from the rowsets; the first child takes them over as its shared orphans.
+TEST_F(LakeTabletMergerTest, test_split_children_carry_no_sstable_of_a_flush_that_skipped_a_lost_segment) {
+    lake::ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    ScopedPkIndexFlush flush;
+    auto source = source_whose_flush_skips_a_lost_segment(next_id(), 0, 100);
+    auto children = split_fixed_point_source(source, {0, 50, 100});
+    ASSERT_EQ(2, children.size());
+    for (const auto& child : children) {
+        prepare_tablet_dirs(child->id());
+        EXPECT_EQ(0, child->sstable_meta().sstables_size());
+        ASSERT_OK(put_tablet_metadata(child));
+    }
+    expect_takes_over_sstables(*children[0], *source);
+    EXPECT_EQ(0, children[1]->orphan_files_size());
+    const auto& owner = children[1];
+    ASSIGN_OR_ABORT(auto written, publish_followup_upsert_delete(owner->id(), owner->version(), 60, 6000, 0, false));
+    ASSIGN_OR_ABORT(auto rows, read_two_column_rows(written));
+    EXPECT_EQ((std::vector<std::pair<int32_t, int32_t>>{{60, 6000}}), rows);
+}
+
+// The same when the split falls back to an identical tablet: here the split picks its own ranges, and a segment has
+// no sort key bounds.
+TEST_F(LakeTabletMergerTest, test_split_fallback_carries_no_sstable_of_a_flush_that_skipped_a_lost_segment) {
+    lake::ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    ScopedPkIndexFlush flush;
+    auto source = source_whose_flush_skips_a_lost_segment(next_id(), 0, 100);
+    auto boundless = std::make_shared<TabletMetadataPB>(*source);
+    auto* segment = boundless->mutable_rowsets(0)->mutable_segment_metas(0);
+    segment->clear_sort_key_min_encoded();
+    segment->clear_sort_key_max_encoded();
+    segment->clear_deprecated_sort_key_min();
+    segment->clear_deprecated_sort_key_max();
+    SplittingTabletInfoPB split;
+    split.set_old_tablet_id(source->id());
+    split.add_new_tablet_ids(next_id());
+    split.add_new_tablet_ids(next_id());
+    TxnInfoPB txn;
+    txn.set_txn_id(next_id());
+    txn.set_commit_time(1);
+    ASSIGN_OR_ABORT(auto children,
+                    lake::split_tablet(_tablet_manager.get(), boundless, split, source->version() + 1, txn));
+    ASSERT_EQ(1, children.size());
+    const auto& child = children.at(split.new_tablet_ids(0));
+    EXPECT_EQ(0, child->sstable_meta().sstables_size());
+    expect_takes_over_sstables(*child, *source);
+    prepare_tablet_dirs(child->id());
+    ASSERT_OK(put_tablet_metadata(child));
+    ASSIGN_OR_ABORT(auto written, publish_followup_upsert_delete(child->id(), child->version(), 60, 6000, 0, false));
+    ASSIGN_OR_ABORT(auto rows, read_two_column_rows(written));
+    EXPECT_EQ((std::vector<std::pair<int32_t, int32_t>>{{10, 100}, {60, 6000}}), rows);
+}
+
+// The same for an identical reshard.
+TEST_F(LakeTabletMergerTest, test_identical_tablet_carries_no_sstable_of_a_flush_that_skipped_a_lost_segment) {
+    lake::ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    ScopedPkIndexFlush flush;
+    auto source = source_whose_flush_skips_a_lost_segment(next_id(), 0, 100);
+    ReshardingTabletInfoPB resharding;
+    auto* identical = resharding.mutable_identical_tablet_info();
+    identical->set_old_tablet_id(source->id());
+    identical->set_new_tablet_id(next_id());
+    prepare_tablet_dirs(identical->new_tablet_id());
+    TxnInfoPB txn;
+    txn.set_txn_id(next_id());
+    txn.set_commit_time(1);
+    txn.set_gtid(1);
+    std::unordered_map<int64_t, TabletMetadataPtr> metadatas;
+    std::unordered_map<int64_t, TabletRangePB> ranges;
+    ASSERT_OK(lake::publish_resharding_tablet(_tablet_manager.get(), resharding, source->version(),
+                                              source->version() + 1, txn, false, metadatas, ranges));
+    const auto& tablet = metadatas.at(identical->new_tablet_id());
+    EXPECT_EQ(0, tablet->sstable_meta().sstables_size());
+    expect_takes_over_sstables(*tablet, *source);
+    ASSIGN_OR_ABORT(auto written, publish_followup_upsert_delete(tablet->id(), tablet->version(), 60, 6000, 0, false));
+    ASSIGN_OR_ABORT(auto rows, read_two_column_rows(written));
+    EXPECT_EQ((std::vector<std::pair<int32_t, int32_t>>{{10, 100}, {60, 6000}}), rows);
 }
 
 // The merge runs on the compute node that serves the first source and flushes every source's index there. That node

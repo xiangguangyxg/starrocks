@@ -4472,12 +4472,14 @@ TEST_F(TabletParallelCompactionManagerTest, test_get_merged_txn_log_large_rowset
     out1_seg->set_segment_idx(0);
     op1->add_ssts();
     op1->add_sst_ranges();
+    op1->set_ignored_lost_segment(true);
     _manager->on_subtask_complete(tablet_id, txn_id, 1, std::move(ctx1));
 
     ASSERT_TRUE(closure.is_finished());
     ASSERT_EQ(1, response.txn_logs_size());
     const auto& op_parallel = response.txn_logs(0).op_parallel_compaction();
     EXPECT_GT(op_parallel.base_compaction_time(), 0);
+    EXPECT_TRUE(op_parallel.subtask_compactions(0).ignored_lost_segment());
     ASSERT_EQ(1, op_parallel.subtask_compactions_size());
     const auto& merged = op_parallel.subtask_compactions(0);
     EXPECT_TRUE(merged.has_output_rowset());
@@ -5861,6 +5863,9 @@ TEST_F(TabletParallelCompactionManagerTest, test_get_merged_txn_log_range_split)
         sm->set_size(1000 * (i + 1));
         sm->set_segment_idx(0);
         sm->set_num_rows(100 * (i + 1));
+        if (i == 1) {
+            op->set_ignored_lost_segment(true);
+        }
 
         {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -5884,6 +5889,7 @@ TEST_F(TabletParallelCompactionManagerTest, test_get_merged_txn_log_range_split)
     ASSERT_EQ(1, op_parallel.subtask_compactions_size());
 
     const auto& merged = op_parallel.subtask_compactions(0);
+    EXPECT_TRUE(merged.ignored_lost_segment());
     EXPECT_EQ(3, merged.input_rowsets_size());
     ASSERT_TRUE(merged.has_output_rowset());
     EXPECT_EQ(600, merged.output_rowset().num_rows());   // 100+200+300

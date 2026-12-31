@@ -294,7 +294,11 @@ DEFINE_FAIL_POINT(skip_lake_pk_index_flush);
 DEFINE_FAIL_POINT(fail_lake_pk_index_flush);
 
 StatusOr<TabletMetadataPtr> PrimaryKeyManager::flush_pk_memtable(const TabletMetadataPtr& metadata,
-                                                                 int64_t generation_version) {
+                                                                 int64_t generation_version,
+                                                                 bool* index_needs_rebuild) {
+    if (index_needs_rebuild != nullptr) {
+        *index_needs_rebuild = false;
+    }
     // Test-only escape hatch: reshard unit tests build hand-crafted metadata with no real
     // in-memory PK memtable, so there is nothing to flush; skip the (index-loading) flush so
     // they exercise the metadata merge/split logic without materializing a real index.
@@ -357,6 +361,17 @@ StatusOr<TabletMetadataPtr> PrimaryKeyManager::flush_pk_memtable(const TabletMet
     // The flush turned memtable bytes into sstable index and filter bytes. Recharge the entry, as the publish path
     // does after its commit.
     update_index_cache_size(index_entry);
+
+    // The sstables are returned all the same, so that the caller hands the ones this flush wrote to vacuum too. The
+    // failure cleanup keeps the stale entries out of the cache.
+    if (index_entry->value().skipped_lost_segment()) {
+        if (index_needs_rebuild == nullptr) {
+            return Status::InternalError(
+                    fmt::format("The primary key index flush of tablet {} skipped a lost segment", tablet_id));
+        }
+        *index_needs_rebuild = true;
+        return mutable_metadata;
+    }
 
     // Success: dismiss the failure cleanup and release the cache entry.
     // write_guard is released when it goes out of scope at function return.
@@ -448,6 +463,7 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
     const int64_t io_count_remote_before = state.stats().io_count_remote;
 
     std::vector<FileMetaPB> orphan_files;
+    std::vector<FileMetaPB> skipped_ssts;
     std::map<int, SegmentFileInfo> replace_segments;
     // Global segment id offset assigned by builder when batch applying multiple op_write in a single publish.
     const uint32_t assigned_global_segments = batch_apply ? builder->assigned_segment_idx() : 0;
@@ -639,7 +655,13 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                 RETURN_IF_ERROR(_do_update_with_condition(params, rowset_id, global_segment_id, condition_column,
                                                           state.upserts(local_id), index, &new_deletes));
             }
-            if (has_prebuilt_sst(op_write, local_id)) {
+            if (has_prebuilt_sst(op_write, local_id) && state.is_segment_lost(local_id)) {
+                // The rows of the segment are gone. Its sstable would take their keys away from the older rows, which
+                // stay visible.
+                if (!index.contains_sstable(op_write.ssts(local_id).name())) {
+                    skipped_ssts.push_back(op_write.ssts(local_id));
+                }
+            } else if (has_prebuilt_sst(op_write, local_id)) {
                 DelvecPagePB delvec_page_pb = builder->delvec_page(rowset_id + global_segment_id);
                 delvec_page_pb.set_version(metadata->version());
                 RETURN_IF_ERROR(index.ingest_sst(op_write.ssts(local_id), op_write.sst_ranges(local_id),
@@ -789,6 +811,10 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
     // 5. update TabletMeta and write to meta file
     for (auto&& each : new_del_vecs) {
         builder->append_delvec(each.second, each.first);
+    }
+    // Not before the check above, after which recovery applies this write again.
+    for (const auto& sst : skipped_ssts) {
+        builder->add_skipped_sst_to_orphans(sst, base_version);
     }
 
     if (batch_apply) {
@@ -2362,6 +2388,9 @@ Status PrimaryKeyManager::publish_primary_compaction(const TxnLogPB_OpCompaction
             << "delvecs.size(): " << delvecs.size() << ", op_compaction.ssts_size(): " << op_compaction.ssts_size();
     for (int i = 0; i < op_compaction.ssts_size(); i++) {
         if (lost_segments.count(static_cast<uint32_t>(i)) > 0) {
+            if (!index.contains_sstable(op_compaction.ssts(i).name())) {
+                builder->add_skipped_sst_to_orphans(op_compaction.ssts(i), base_version);
+            }
             continue;
         }
         uint32_t rssid = metadata->next_rowset_id() + get_segment_idx(op_compaction.output_rowset(), i);
@@ -2375,6 +2404,14 @@ Status PrimaryKeyManager::publish_primary_compaction(const TxnLogPB_OpCompaction
     // ingested above, the ingest already flushed the memtables, and an index flush here writes no sstable.
     RETURN_IF_ERROR(apply_opcompaction_to_metadata(*metadata, *tablet_schema, op_compaction, txn_id, max_rowset_id,
                                                    &index, builder));
+    // The rows of a lost segment are in no output segment, so their index entries still point at the input rowsets
+    // removed above.
+    if (op_compaction.ignored_lost_segment() || !lost_segments.empty()) {
+        LOG(WARNING) << "Compaction skipped lost segments, mark the primary key index for a rebuild, tablet: "
+                     << tablet.id() << " txn: " << txn_id << " lost input: " << op_compaction.ignored_lost_segment()
+                     << " lost output segments: " << lost_segments.size();
+        builder->mark_primary_index_needs_rebuild();
+    }
     RETURN_IF_ERROR(builder->update_num_del_stat(segment_id_to_add_dels));
     {
         // index.apply_opcompaction opens the output index sstable(s) (footer + bloom filter), so it can do I/O.

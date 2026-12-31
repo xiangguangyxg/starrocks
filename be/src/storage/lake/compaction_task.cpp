@@ -159,6 +159,11 @@ int64_t CompactionTask::num_rows_for_chunk_size(const Rowset& rowset, const std:
     return num_rows;
 }
 
+bool CompactionTask::skipped_lost_segment() const {
+    return std::any_of(_input_rowsets.begin(), _input_rowsets.end(),
+                       [](const auto& rowset) { return !rowset->lost_segment_positions().empty(); });
+}
+
 Status CompactionTask::execute_index_major_compaction(TxnLogPB* txn_log) {
     if (_tablet.get_schema()->keys_type() == KeysType::PRIMARY_KEYS) {
         SCOPED_RAW_TIMER(&_context->stats->pk_sst_merge_ns);
@@ -167,6 +172,12 @@ Status CompactionTask::execute_index_major_compaction(TxnLogPB* txn_log) {
         // in TabletParallelCompactionManager::get_merged_txn_log.
         // This avoids multiple subtasks competing to compact the same SST files.
         if (_context->subtask_id >= 0) {
+            return Status::OK();
+        }
+        // While a lost segment is above the sstables, every publish on a cold index rebuilds the index, and drops a
+        // compaction that merged the replaced sstables. Leave the merge out, so that the compaction that retires the
+        // lost segment applies.
+        if (!_context->is_unshare && skipped_lost_segment()) {
             return Status::OK();
         }
         // The index sstables are read here and by the merge tasks this starts, on their own pool: as this compaction.
@@ -190,6 +201,10 @@ Status CompactionTask::fill_compaction_segment_info(TxnLogPB_OpCompaction* op_co
     }
     for (auto& rowset : _input_rowsets) {
         op_compaction->add_input_rowsets(rowset->id());
+    }
+
+    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && skipped_lost_segment()) {
+        op_compaction->set_ignored_lost_segment(true);
     }
 
     // check last rowset whether this is a partial compaction

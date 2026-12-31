@@ -70,6 +70,7 @@
 #include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
+#include "storage/lake/txn_log_applier.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_iterator.h"
@@ -520,6 +521,45 @@ public:
         CHECK_OK(writer->finish_with_txnlog());
         writer->close();
         return txn_id;
+    }
+
+    // Deletes the file of the first segment of the rowset at |rowset_index| of |version|, as a lost object does.
+    void lose_segment(int64_t tablet_id, int64_t version, int rowset_index) {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        lose_file(
+                _tablet_mgr->segment_location(tablet_id, metadata->rowsets(rowset_index).segment_metas(0).filename()));
+    }
+
+    void lose_file(const std::string& path) {
+        _tablet_mgr->prune_metacache();
+        CHECK_OK(fs::delete_file(path));
+    }
+
+    // Per-segment sstables of a load or a compaction are built for the V2 key encoding only.
+    void use_v2_key_encoding() {
+        _tablet_metadata->mutable_schema()->set_primary_key_encoding_type(
+                PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+        _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+        _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+    }
+
+    bool is_index_cached(int64_t tablet_id) {
+        auto* entry = _primary_key_mgr->index_cache().get(tablet_id);
+        if (entry == nullptr) {
+            return false;
+        }
+        _primary_key_mgr->release_primary_index_cache(entry);
+        return true;
+    }
+
+    // Checks that no file |metadata| lists for vacuum is an sstable of its index, and that it lists none twice.
+    static void expect_sound_orphans(const TabletMetadataPB& metadata) {
+        std::set<std::string> names;
+        for (const auto& file : metadata.orphan_files()) {
+            EXPECT_TRUE(names.insert(file.name()).second) << file.name();
+            EXPECT_EQ(nullptr, find_sstable(metadata, file.name())) << file.name();
+        }
     }
 
     // Starts a compaction of the tablet at |version|: it reads its inputs now, and the txn returned commits it.
@@ -5186,6 +5226,382 @@ TEST_P(LakePrimaryKeyPublishTest, test_compaction_publish_tolerates_lost_output_
     // The tablet stays readable afterwards (a lost segment's rows are simply gone).
     ASSIGN_OR_ABORT(auto chunk, read(tablet_id, version));
     (void)chunk;
+}
+
+// The compaction reads a lost input segment as empty, so the index entries of its rows are neither moved to the output
+// nor erased. The publish hands the index sstables to vacuum, and the next load rebuilds the index from the rowsets.
+TEST_P(LakePrimaryKeyPublishTest, test_load_after_compaction_with_lost_input_segment) {
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    const auto keys = write_index_filesets(tablet_id, &version);
+    // The first rowset holds the highest keys.
+    const auto lost_keys = key_range(3 * kChunkSize, kChunkSize);
+    lose_segment(tablet_id, version, 0);
+
+    const auto txn_id = start_compaction(tablet_id, version);
+    ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    EXPECT_TRUE(log->op_compaction().ignored_lost_segment());
+    // The rebuild would replace the inputs of an index merge, and the publish would drop the compaction.
+    EXPECT_EQ(0, log->op_compaction().input_sstables_size());
+    ASSIGN_OR_ABORT(auto before, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+    version++;
+    ASSIGN_OR_ABORT(auto discarded, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    EXPECT_EQ(0, discarded->sstable_meta().sstables_size());
+    ASSERT_GT(before->sstable_meta().sstables_size(), 0);
+    for (const auto& sstable : before->sstable_meta().sstables()) {
+        const auto* orphan = find_orphan(*discarded, sstable.filename());
+        ASSERT_NE(nullptr, orphan) << sstable.filename();
+        EXPECT_EQ(sstable.generation_version(), orphan->version());
+    }
+    expect_sound_orphans(*discarded);
+    EXPECT_FALSE(is_index_cached(tablet_id));
+    EXPECT_EQ(rows_of(key_range(0, 3 * kChunkSize)), key_values(tablet_id, version));
+
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(lost_keys))).status());
+    version++;
+    EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+    EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+    EXPECT_TRUE(is_index_cached(tablet_id));
+}
+
+// A compaction whose output segment is lost before the publish leaves the index entries of its rows at the retired
+// input rowsets too, whether the publish replaces the entries itself or ingests a prebuilt sstable per segment.
+TEST_P(LakePrimaryKeyPublishTest, test_load_after_compaction_with_lost_output_segment) {
+    use_v2_key_encoding();
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    for (bool prebuilt_ssts : {false, true}) {
+        SCOPED_TRACE(prebuilt_ssts ? "prebuilt sstables" : "no prebuilt sstables");
+        const auto tablet_id = new_cloud_native_pk_tablet()->id();
+        const auto keys = key_range(0, 2 * kChunkSize);
+        int64_t version = 1;
+        for (int i = 0; i < 2; i++) {
+            auto load_keys = key_range(i * kChunkSize, kChunkSize);
+            ASSERT_OK(publish_single_version(tablet_id, ++version, write_load(tablet_id, keys_chunk(load_keys)))
+                              .status());
+        }
+        ConfigResetGuard<int64_t> eager_guard(&config::pk_index_eager_build_threshold_bytes,
+                                              prebuilt_ssts ? 1 : std::numeric_limits<int64_t>::max());
+        const auto txn_id = start_compaction(tablet_id, version);
+        ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+        const auto& op = log->op_compaction();
+        ASSERT_EQ(1, op.output_rowset().segment_metas_size());
+        ASSERT_EQ(prebuilt_ssts ? 1 : 0, op.ssts_size());
+        lose_file(_tablet_mgr->segment_location(tablet_id, op.output_rowset().segment_metas(0).filename()));
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+        EXPECT_EQ(0, read_rows(tablet_id, version));
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        EXPECT_EQ(0, metadata->sstable_meta().sstables_size());
+        EXPECT_FALSE(is_index_cached(tablet_id));
+        for (const auto& sst : op.ssts()) {
+            const auto* orphan = find_orphan(*metadata, sst.name());
+            ASSERT_NE(nullptr, orphan) << sst.name();
+            EXPECT_EQ(version - 1, orphan->version());
+        }
+        expect_sound_orphans(*metadata);
+
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(keys))).status());
+        version++;
+        EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+        EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+    }
+}
+
+// Only the first of several output segments is lost. The delete vectors of the others must stay with them: a load
+// published while the compaction ran replaced a row that is in the last one.
+TEST_P(LakePrimaryKeyPublishTest, test_compaction_with_one_of_its_output_segments_lost) {
+    use_v2_key_encoding();
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    for (bool prebuilt_ssts : {false, true}) {
+        SCOPED_TRACE(prebuilt_ssts ? "prebuilt sstables" : "no prebuilt sstables");
+        const auto tablet_id = new_cloud_native_pk_tablet()->id();
+        const auto keys = key_range(0, 2 * kChunkSize);
+        int64_t version = 1;
+        for (int i = 0; i < 2; i++) {
+            auto load_keys = key_range(i * kChunkSize, kChunkSize);
+            ASSERT_OK(publish_single_version(tablet_id, ++version, write_load(tablet_id, keys_chunk(load_keys)))
+                              .status());
+        }
+        int64_t txn_id = 0;
+        {
+            ConfigResetGuard<int64_t> eager_guard(&config::pk_index_eager_build_threshold_bytes,
+                                                  prebuilt_ssts ? 1 : std::numeric_limits<int64_t>::max());
+            ConfigResetGuard<int64_t> segment_size_guard(&config::max_segment_file_size, 50);
+            ConfigResetGuard<int32_t> chunk_size_guard(&config::vector_chunk_size, 10);
+            txn_id = start_compaction(tablet_id, version);
+        }
+        const int32_t updated_key = keys.back();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, write_single_upsert_txn(tablet_id, updated_key, 1000))
+                          .status());
+        version++;
+        ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+        const auto& output = log->op_compaction().output_rowset();
+        ASSERT_GT(output.segment_metas_size(), 1);
+        ASSERT_EQ(prebuilt_ssts ? output.segment_metas_size() : 0, log->op_compaction().ssts_size());
+        lose_file(_tablet_mgr->segment_location(tablet_id, output.segment_metas(0).filename()));
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+        const int32_t lost_rows = output.segment_metas(0).num_rows();
+        ASSERT_GT(lost_rows, 0);
+        auto expected = rows_of(key_range(lost_rows, static_cast<int32_t>(keys.size()) - lost_rows));
+        expected[updated_key] = 1000;
+        EXPECT_EQ(static_cast<int64_t>(expected.size()), read_rows(tablet_id, version));
+        EXPECT_EQ(expected, key_values(tablet_id, version));
+
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(keys))).status());
+        version++;
+        EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+        EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+    }
+}
+
+// A cold index load skips a lost segment above the watermark of the last sstable, so the older version of its keys in
+// the sstables shows again, at rows whose delete vector already covers them. The index is rebuilt before its first use.
+TEST_P(LakePrimaryKeyPublishTest, test_load_after_cold_index_load_with_lost_segment) {
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    for (bool parallel : {false, true}) {
+        SCOPED_TRACE(parallel ? "parallel" : "serial");
+        std::optional<RebuildMemPressureGuard> serial_guard;
+        std::optional<ConfigResetGuard<int32_t>> ratio_guard;
+        if (parallel) {
+            ratio_guard.emplace(&config::pk_index_parallel_rebuild_mem_ratio, 100);
+        } else {
+            serial_guard.emplace();
+        }
+        const auto tablet_id = new_cloud_native_pk_tablet()->id();
+        int64_t version = 1;
+        const auto keys = write_index_filesets(tablet_id, &version);
+        const auto updated_keys = key_range(0, kChunkSize);
+        for (int i = 0; i < 2; i++) {
+            ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(updated_keys)))
+                              .status());
+            version++;
+        }
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        ASSERT_LT(metadata->sstable_meta().sstables().rbegin()->max_rss_rowid() >> 32,
+                  metadata->rowsets(metadata->rowsets_size() - 2).id());
+        lose_segment(tablet_id, version, metadata->rowsets_size() - 1);
+        ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(updated_keys)))
+                          .status());
+        version++;
+        ASSIGN_OR_ABORT(auto rebuilt, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        for (const auto& sstable : metadata->sstable_meta().sstables()) {
+            EXPECT_TRUE(has_orphan(*rebuilt, sstable.filename())) << sstable.filename();
+        }
+        expect_sound_orphans(*rebuilt);
+        EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+        EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+    }
+}
+
+// The cold load of the publish of a compaction finds the loss, and the rebuild replaces the sstables the compaction
+// merged. The compaction is dropped. An attempt on a node with a warm index would have applied it, and a version written
+// after it can need its segments, so vacuum is not told to delete them.
+TEST_P(LakePrimaryKeyPublishTest, test_compaction_dropped_by_cold_index_load_keeps_its_segments) {
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    const auto keys = write_index_filesets(tablet_id, &version);
+    const auto updated_keys = key_range(0, kChunkSize);
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(updated_keys))).status());
+    version++;
+    const auto txn_id = start_compaction(tablet_id, version);
+    ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    ASSERT_GT(log->op_compaction().input_sstables_size(), 0);
+    ASSERT_FALSE(log->op_compaction().ignored_lost_segment());
+    ASSIGN_OR_ABORT(auto base, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    lose_segment(tablet_id, version, base->rowsets_size() - 1);
+    ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+    version++;
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    EXPECT_EQ(base->rowsets_size(), metadata->rowsets_size());
+    expect_orphaned(*metadata, new_output_sstables(log->op_compaction()));
+    for (const auto& segment : log->op_compaction().output_rowset().segment_metas()) {
+        EXPECT_FALSE(has_orphan(*metadata, segment.filename())) << segment.filename();
+    }
+    expect_sound_orphans(*metadata);
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(updated_keys))).status());
+    version++;
+    EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+    EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+}
+
+// The flush before a split or a merge can be the cold load that skips the lost segment. It tells the caller, which then
+// carries none of the sstables into the new tablets, and fails for a caller that cannot be told.
+TEST_P(LakePrimaryKeyPublishTest, test_reshard_flush_reports_an_index_that_skipped_a_lost_segment) {
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    write_index_filesets(tablet_id, &version);
+    const auto updated_keys = key_range(0, kChunkSize);
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(updated_keys))).status());
+    version++;
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    bool index_needs_rebuild = true;
+    ASSERT_OK(_primary_key_mgr->flush_pk_memtable(metadata, version + 1, &index_needs_rebuild).status());
+    EXPECT_FALSE(index_needs_rebuild);
+    EXPECT_TRUE(is_index_cached(tablet_id));
+
+    lose_segment(tablet_id, version, metadata->rowsets_size() - 1);
+    ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+    auto st = _primary_key_mgr->flush_pk_memtable(metadata, version + 1).status();
+    EXPECT_TRUE(st.is_internal_error()) << st;
+    EXPECT_FALSE(is_index_cached(tablet_id));
+
+    ASSIGN_OR_ABORT(auto flushed, _primary_key_mgr->flush_pk_memtable(metadata, version + 1, &index_needs_rebuild));
+    EXPECT_TRUE(index_needs_rebuild);
+    EXPECT_FALSE(is_index_cached(tablet_id));
+    // Returned all the same, so that the caller hands them to vacuum.
+    for (const auto& sstable : metadata->sstable_meta().sstables()) {
+        EXPECT_TRUE(std::any_of(flushed->sstable_meta().sstables().begin(), flushed->sstable_meta().sstables().end(),
+                                [&](const auto& sst) { return sst.filename() == sstable.filename(); }))
+                << sstable.filename();
+    }
+}
+
+// One batch publishes the compaction that marks the index and a load that uses it: the rebuild happens in between, and
+// discards the sstables the index holds then.
+TEST_P(LakePrimaryKeyPublishTest, test_batch_publish_of_lossy_compaction_and_load) {
+    use_v2_key_encoding();
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    ConfigResetGuard<int64_t> eager_guard(&config::pk_index_eager_build_threshold_bytes, 1);
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    const auto keys = write_index_filesets(tablet_id, &version);
+    ASSIGN_OR_ABORT(auto base, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    lose_segment(tablet_id, version, 0);
+    const auto compaction_txn_id = start_compaction(tablet_id, version);
+    ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(tablet_id, compaction_txn_id));
+    // The compaction ingests this sstable into the index, and the rebuild discards it in the same publish.
+    ASSERT_EQ(1, log->op_compaction().ssts_size());
+    std::vector<int64_t> txn_ids{compaction_txn_id, write_load(tablet_id, keys_chunk(keys))};
+    ASSERT_OK(batch_publish(tablet_id, version, version + 2, txn_ids).status());
+    version += 2;
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    for (const auto& sstable : base->sstable_meta().sstables()) {
+        EXPECT_TRUE(has_orphan(*metadata, sstable.filename())) << sstable.filename();
+    }
+    const auto* ingested = find_orphan(*metadata, log->op_compaction().ssts(0).name());
+    ASSERT_NE(nullptr, ingested);
+    EXPECT_EQ(version - 2, ingested->version());
+    expect_sound_orphans(*metadata);
+    EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+    EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+    ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(keys))).status());
+    version++;
+    EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+}
+
+// A loaded segment is lost before its publish. Its prebuilt sstable must not take the keys away from the older rows,
+// which stay visible: a later load would then miss them, and leave two rows of one key.
+TEST_P(LakePrimaryKeyPublishTest, test_publish_of_lost_segment_with_prebuilt_sstable) {
+    use_v2_key_encoding();
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    ConfigResetGuard<int64_t> eager_guard(&config::pk_index_eager_build_threshold_bytes, 1);
+    const auto tablet_id = _tablet_metadata->id();
+    // Only a load that spills builds its sstables: it takes more than one write past the write buffer.
+    ConfigResetGuard<int64_t> write_buffer_guard(&config::write_buffer_size, 512);
+    constexpr int kWrites = 3;
+    constexpr int kRowsPerWrite = 80;
+    const auto keys = key_range(0, kWrites * kRowsPerWrite);
+    auto write_spilled_load = [&]() {
+        std::vector<uint32_t> indexes(kRowsPerWrite);
+        std::iota(indexes.begin(), indexes.end(), 0);
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
+                                             .set_tablet_manager(_tablet_mgr.get())
+                                             .set_tablet_id(tablet_id)
+                                             .set_txn_id(txn_id)
+                                             .set_partition_id(_partition_id)
+                                             .set_mem_tracker(_mem_tracker.get())
+                                             .set_schema_id(_tablet_schema->id())
+                                             .set_slot_descriptors(&_slot_pointers)
+                                             .set_profile(&_dummy_runtime_profile)
+                                             .build());
+        CHECK_OK(writer->open());
+        for (int i = 0; i < kWrites; i++) {
+            auto chunk = keys_chunk(key_range(i * kRowsPerWrite, kRowsPerWrite));
+            CHECK_OK(writer->write(*chunk, indexes.data(), indexes.size()));
+        }
+        CHECK_OK(writer->finish_with_txnlog());
+        writer->close();
+        return txn_id;
+    };
+    int64_t version = 1;
+    ASSERT_OK(publish_single_version(tablet_id, ++version, write_load(tablet_id, keys_chunk(keys))).status());
+    const auto txn_id = write_spilled_load();
+    ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    ASSERT_GT(log->op_write().ssts_size(), 0);
+    lose_file(_tablet_mgr->segment_location(tablet_id, log->op_write().rowset().segment_metas(0).filename()));
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+    version++;
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    const auto* orphan = find_orphan(*metadata, log->op_write().ssts(0).name());
+    ASSERT_NE(nullptr, orphan);
+    EXPECT_EQ(version - 1, orphan->version());
+    expect_sound_orphans(*metadata);
+    EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write_load(tablet_id, keys_chunk(keys))).status());
+    version++;
+    EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+    EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+}
+
+// One publish applies a compaction that marks the index and then a multi-statement write that has to recover, when the
+// rebuild itself fails or after it. Every sstable the publish discards goes to vacuum once, also the one the compaction
+// put into the index, which no metadata lists.
+TEST_P(LakePrimaryKeyPublishTest, test_multi_statement_write_recovers_after_lossy_compaction) {
+    use_v2_key_encoding();
+    ConfigResetGuard<bool> ignore_lost_guard(&config::experimental_lake_ignore_lost_segment, true);
+    ConfigResetGuard<bool> recover_guard(&config::enable_primary_key_recover, true);
+    ConfigResetGuard<int64_t> eager_guard(&config::pk_index_eager_build_threshold_bytes, 1);
+    for (bool fail_in_rebuild : {false, true}) {
+        SCOPED_TRACE(fail_in_rebuild ? "the rebuild fails" : "the write fails");
+        const auto tablet_id = new_cloud_native_pk_tablet()->id();
+        int64_t version = 1;
+        const auto keys = write_index_filesets(tablet_id, &version);
+        ASSIGN_OR_ABORT(auto base, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        lose_segment(tablet_id, version, 0);
+        ASSIGN_OR_ABORT(auto compaction, _tablet_mgr->get_txn_log(tablet_id, start_compaction(tablet_id, version)));
+        ASSERT_TRUE(compaction->op_compaction().ignored_lost_segment());
+        ASSERT_EQ(1, compaction->op_compaction().ssts_size());
+        ASSIGN_OR_ABORT(auto load, _tablet_mgr->get_txn_log(tablet_id, write_load(tablet_id, keys_chunk(keys))));
+
+        ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(tablet_id));
+        auto metadata = std::make_shared<TabletMetadata>(*base);
+        metadata->clear_orphan_files();
+        metadata->clear_compaction_inputs();
+        version += 2;
+        auto applier = new_txn_log_applier(tablet, metadata, version, /*rebuild_pindex=*/false,
+                                           /*skip_write_tablet_metadata=*/false);
+        ASSERT_OK(applier->init());
+        ASSERT_OK(applier->apply(*compaction));
+        // Both raise the recovery that writes the batch again: the load of the rebuilt index, and the write after it.
+        ASSERT_OK(publish_with_injected(fail_in_rebuild ? "lake_index_load.1" : "delvec_inconsistent",
+                                        Status::AlreadyExist("injected"), 1,
+                                        [&]() -> StatusOr<TabletMetadataPtr> {
+                                            RETURN_IF_ERROR(applier->apply(TxnLogVector{load}));
+                                            return metadata;
+                                        })
+                          .status());
+        ASSERT_OK(applier->finish());
+        applier.reset();
+        for (const auto& sstable : base->sstable_meta().sstables()) {
+            EXPECT_TRUE(has_orphan(*metadata, sstable.filename())) << sstable.filename();
+        }
+        EXPECT_TRUE(has_orphan(*metadata, compaction->op_compaction().ssts(0).name()));
+        expect_sound_orphans(*metadata);
+        EXPECT_EQ(static_cast<int64_t>(keys.size()), read_rows(tablet_id, version));
+        EXPECT_EQ(rows_of(keys), key_values(tablet_id, version));
+    }
 }
 
 // Verify the publish path emits the trace counters added to attribute a slow lake publish. The test

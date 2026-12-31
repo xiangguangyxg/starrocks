@@ -102,6 +102,12 @@ std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateState
 
 class RowsetUpdateState {
 public:
+    // Whether prepare() found the file of segment |segment_id| missing and skipped it
+    // (experimental_lake_ignore_lost_segment).
+    bool is_segment_lost(uint32_t segment_id) const {
+        return _rowset_ptr->lost_segment_positions().contains(static_cast<int32_t>(segment_id));
+    }
+
     RowsetUpdateState();
     ~RowsetUpdateState();
 

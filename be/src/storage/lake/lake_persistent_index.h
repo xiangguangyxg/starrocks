@@ -236,6 +236,16 @@ public:
     static Status parallel_major_compact(LakePersistentIndexParallelCompactMgr* compact_mgr, TabletManager* tablet_mgr,
                                          const TabletMetadataPtr& metadata, TxnLogPB* txn_log, bool unshare = false);
 
+    // Whether the load skipped a lost segment (experimental_lake_ignore_lost_segment) whose rows the sstables do not
+    // cover. An older entry of their keys, for a deleted row, can show again: the index must be rebuilt before use.
+    bool skipped_lost_segment() const { return _skipped_lost_segment; }
+
+    bool contains_sstable(const std::string& filename) const;
+
+    // Adds every sstable file of this index to |sstables|, those of the flushes still running included, which it waits
+    // for. For a caller that discards the index.
+    Status collect_sstables_to_discard(PersistentIndexSstableMetaPB* sstables);
+
     // Whether the index holds a fileset of the input sstables of |op_compaction|.
     bool has_compaction_inputs(const TxnLogPB_OpCompaction& op_compaction) const;
 
@@ -474,6 +484,8 @@ private:
     // Key range of a range-distribution tablet, set by load_from_lake_tablet; empty when the tablet
     // is unbounded (or not range-distributed).
     std::optional<SstSeekRange> _tablet_sst_range;
+    // See skipped_lost_segment().
+    bool _skipped_lost_segment{false};
     // Collection of sstable fileset, from old to new.
     std::vector<std::unique_ptr<PersistentIndexSstableFileset>> _sstable_filesets;
 

@@ -105,6 +105,7 @@ void LakePersistentIndex::_reset_index_state() {
     _publish_sst_flush_bytes = 0;
     _publish_version = 0;
     _key_size = 0;
+    _skipped_lost_segment = false;
 }
 
 StatusOr<std::vector<PersistentIndexSstableUniquePtr>> LakePersistentIndex::_open_sstables_parallel(
@@ -261,10 +262,8 @@ Status LakePersistentIndex::ingest_sst(const FileMetaPB& sst_meta, const Persist
     // Skip if this SST already exists in _sstable_filesets (loaded by init from metadata
     // with correct shared and fileset_id). This avoids duplicate ingest during tablet split
     // where the SST was already loaded from the shared metadata.
-    for (const auto& fileset : _sstable_filesets) {
-        if (fileset->contains_sst(sst_meta.name())) {
-            return Status::OK();
-        }
+    if (contains_sstable(sst_meta.name())) {
+        return Status::OK();
     }
     TRACE_COUNTER_SCOPE_LATENCY_US("ingest_sst_latency_us");
     auto sstable = std::make_unique<PersistentIndexSstable>();
@@ -973,6 +972,19 @@ void LakePersistentIndex::assign_generation_versions(PersistentIndexSstableMetaP
     }
 }
 
+bool LakePersistentIndex::contains_sstable(const std::string& filename) const {
+    return std::any_of(_sstable_filesets.begin(), _sstable_filesets.end(),
+                       [&](const auto& fileset) { return fileset->contains_sst(filename); });
+}
+
+Status LakePersistentIndex::collect_sstables_to_discard(PersistentIndexSstableMetaPB* sstables) {
+    RETURN_IF_ERROR(_wait_inactive_flushes(config::pk_index_memtable_max_wait_flush_timeout_ms * 1000));
+    for (const auto& fileset : _sstable_filesets) {
+        fileset->get_all_sstable_pbs(sstables);
+    }
+    return Status::OK();
+}
+
 Status LakePersistentIndex::_dump_sstable_meta(PersistentIndexSstableMetaPB* sstable_meta) const {
     int64_t last_max_rss_rowid = 0;
     for (auto& sstable_fileset : _sstable_filesets) {
@@ -1414,6 +1426,7 @@ struct OneRowsetScan {
     std::vector<RebuildScanUnit> units; // seg_ord/rssid/rowset_version set; global_seq/rowset_ord set by caller
     int64_t rowset_version = 0;
     bool has_del_files = false;
+    bool skipped_lost_rows = false; // a lost segment has rows above the rebuild point
 };
 
 // Output of Phase A for the parallel path. `rowset_iters`/`rowset_seg_stats` own the per-rowset
@@ -1424,6 +1437,7 @@ struct RebuildScanPlan {
     std::vector<std::vector<OlapReaderStatistics>> rowset_seg_stats;
     std::vector<RebuildRowsetEntry> rebuild_rowsets;
     std::vector<RebuildScanUnit> scan_units;
+    bool skipped_lost_rows = false; // of any rowset, see OneRowsetScan
 };
 
 // Immutable inputs + thread-safe sinks shared by every Phase B worker.
@@ -1514,6 +1528,16 @@ StatusOr<std::optional<OneRowsetScan>> build_one_rowset_scan(const RowsetPtr& ro
     // LakePrimaryIndex / the local persistent-index loader already use RETURN_ERROR_IF_FALSE.
     RETURN_ERROR_IF_FALSE(out.iters.size() == rowset->num_segments(), "itrs.size != num_segments");
 
+    for (int32_t pos : rowset->lost_segment_positions()) {
+        const uint32_t rssid = rowset->id() + get_segment_idx(rowset->metadata(), pos);
+        const auto& segment_meta = rowset->metadata().segment_metas(pos);
+        const uint64_t first_rowid = (rebuild_rss_rowid_point & 0xFFFFFFFF) + 1;
+        if (rssid > rebuild_rss_id ||
+            (rssid == rebuild_rss_id && (!segment_meta.has_num_rows() || first_rowid < segment_meta.num_rows()))) {
+            out.skipped_lost_rows = true;
+        }
+    }
+
     // One flat scan unit per non-null, non-skipped segment; the unit borrows the iterator owned by
     // out.iters.
     for (size_t i = 0; i < out.iters.size(); i++) {
@@ -1562,6 +1586,7 @@ StatusOr<RebuildScanPlan> build_rebuild_scan_units(TabletManager* tablet_mgr, co
         if (!one.has_value()) {
             continue;
         }
+        plan.skipped_lost_rows |= one->skipped_lost_rows;
         const int rowset_ord = static_cast<int>(plan.rebuild_rowsets.size());
         plan.rebuild_rowsets.push_back(RebuildRowsetEntry{rowset, one->rowset_version, one->has_del_files});
         for (auto& unit : one->units) {
@@ -1778,6 +1803,8 @@ Status LakePersistentIndex::load_from_lake_tablet(TabletManager* tablet_mgr, con
                                                   rebuild_rss_id, rebuild_rss_rowid_point, &stats, delvec_metadata));
         auto& scan_units = plan.scan_units;
         auto& rebuild_rowsets = plan.rebuild_rowsets;
+        // Without sstables the index is rebuilt from every rowset, and there is no older entry to show again.
+        _skipped_lost_segment = plan.skipped_lost_rows && !sstables.empty();
         std::vector<RebuildScanUnitResult> unit_results(scan_units.size());
 
         // Phase B (PARALLEL): one task per (rowset, segment) unit on pk_index_execution_thread_pool via
@@ -1843,6 +1870,7 @@ Status LakePersistentIndex::load_from_lake_tablet(TabletManager* tablet_mgr, con
             if (!one.has_value()) {
                 continue;
             }
+            _skipped_lost_segment |= one->skipped_lost_rows && !sstables.empty();
             for (const auto& unit : one->units) {
                 TRACE_COUNTER_SCOPE_LATENCY_US("rebuild_index_segment_cost_us");
                 TRACE_COUNTER_INCREMENT("rebuild_index_segment_cnt", 1);

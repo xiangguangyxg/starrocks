@@ -198,6 +198,11 @@ Status PrimaryKeyCompactionConflictResolver::execute() {
                             RETURN_IF_ERROR(mapper_iter.next_values(n, &skipped));
                             remaining -= n;
                         }
+                        // An empty delvec placeholder keeps the delvecs aligned with the segments; the caller skips it.
+                        _lost_segment_positions.insert(static_cast<uint32_t>(segment_id));
+                        DelVectorPtr dv = std::make_shared<DelVector>();
+                        dv->init(params.new_version, nullptr, 0);
+                        handle_delvec_result_func(params.rowset_id + segment_id, dv, 0);
                     }
                 }
                 return Status::OK();

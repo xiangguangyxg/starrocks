@@ -346,8 +346,9 @@ CONTINUE_HANDLE_IDENTICAL_TABLET:
     // rebuild then re-derives an index inconsistent with the inherited delvec, surfacing as a
     // duplicate-key on rebuild or a delvec-inconsistency when a cross-published op_write is applied.
     // flush_pk_memtable is a no-op for non-PK / non-cloud-native-persistent-index tablets.
-    auto flushed_old_metadata_or =
-            tablet_manager->primary_key_mgr()->flush_pk_memtable(old_tablet_old_metadata_or.value(), new_version);
+    bool index_needs_rebuild = false;
+    auto flushed_old_metadata_or = tablet_manager->primary_key_mgr()->flush_pk_memtable(
+            old_tablet_old_metadata_or.value(), new_version, &index_needs_rebuild);
     if (!flushed_old_metadata_or.ok()) {
         g_tablet_reshard_identical_failed << 1;
         return flushed_old_metadata_or.status();
@@ -377,6 +378,14 @@ CONTINUE_HANDLE_IDENTICAL_TABLET:
     new_tablet_new_metadata->clear_compaction_inputs();
     new_tablet_new_metadata->clear_orphan_files();
     new_tablet_new_metadata->clear_prev_garbage_version();
+    // As in split_tablet: the new tablet carries none of the stale sstables, and takes them over as its orphans.
+    if (index_needs_rebuild) {
+        LOG(WARNING) << "The primary key index flush of tablet " << identical_tablet.old_tablet_id()
+                     << " skipped a lost segment, the identical tablet " << identical_tablet.new_tablet_id()
+                     << " rebuilds the index, txn_id: " << txn_info.txn_id();
+        tablet_reshard_helper::drop_index_sstables(*old_tablet_old_metadata, /*take_over=*/true,
+                                                   new_tablet_new_metadata.get());
+    }
     // uid is inherited verbatim from the source rowsets via the metadata copy above.
     new_metadatas.emplace(identical_tablet.new_tablet_id(), std::move(new_tablet_new_metadata));
     return Status::OK();

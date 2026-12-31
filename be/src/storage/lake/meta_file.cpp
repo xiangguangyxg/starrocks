@@ -992,6 +992,12 @@ void MetaFileBuilder::remove_compacted_sst(const TxnLogPB_OpCompaction& op_compa
     }
 }
 
+void MetaFileBuilder::add_skipped_sst_to_orphans(const FileMetaPB& sst, int64_t base_version) {
+    auto* orphan = _tablet_meta->add_orphan_files();
+    orphan->CopyFrom(sst);
+    orphan->set_version(base_version);
+}
+
 void MetaFileBuilder::remove_lcrm_file(const TxnLogPB_OpCompaction& op_compaction) {
     // Mark lcrm file as orphan for garbage collection
     // WHY: After compaction publish completes, the mapper file is no longer needed.

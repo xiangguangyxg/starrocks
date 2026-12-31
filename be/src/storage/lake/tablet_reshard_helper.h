@@ -125,6 +125,15 @@ void set_idg_shared(IndexDeltaGroupVerPB* idg, bool shared);
 // Reads metadata only; performs no I/O.
 bool has_shared_files(const TabletMetadataPB& metadata);
 
+// Records |sst|, an index sstable that |tablet| does not carry, as its shared orphan: vacuum deletes the file once no
+// tablet of the partition references it.
+void record_shared_sst_orphan(const PersistentIndexSstablePB& sst, TabletMetadataPB* tablet);
+
+// For a split or identical reshard whose flush skipped a lost segment (see PrimaryKeyManager::flush_pk_memtable):
+// |tablet| carries none of the sstables of |flushed| and rebuilds its index from its rowsets on its first load. With
+// |take_over|, |tablet| also records them as its shared orphans; one new tablet of the reshard takes them over.
+void drop_index_sstables(const TabletMetadataPB& flushed, bool take_over, TabletMetadataPB* tablet);
+
 StatusOr<TabletRangePB> intersect_range(const TabletRangePB& lhs_pb, const TabletRangePB& rhs_pb);
 StatusOr<TabletRangePB> union_range(const TabletRangePB& lhs_pb, const TabletRangePB& rhs_pb);
 Status update_rowset_range(RowsetMetadataPB* rowset, const TabletRangePB& range);

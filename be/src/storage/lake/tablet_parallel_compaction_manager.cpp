@@ -1459,6 +1459,9 @@ StatusOr<TxnLogPB> TabletParallelCompactionManager::get_merged_txn_log(int64_t t
                     total_data_size += output.data_size();
                 }
 
+                if (subtask_op.ignored_lost_segment()) {
+                    merged_compaction->set_ignored_lost_segment(true);
+                }
                 for (const auto& sst : subtask_op.ssts()) {
                     merged_compaction->add_ssts()->CopyFrom(sst);
                 }
@@ -1678,6 +1681,9 @@ StatusOr<TxnLogPB> TabletParallelCompactionManager::get_merged_txn_log(int64_t t
                     }
 
                     // Merge ssts and sst_ranges (they are generated together in compaction)
+                    if (subtask_op.ignored_lost_segment()) {
+                        merged_compaction->set_ignored_lost_segment(true);
+                    }
                     for (const auto& sst : subtask_op.ssts()) {
                         merged_compaction->add_ssts()->CopyFrom(sst);
                     }

@@ -184,6 +184,18 @@ public:
 
     void remove_compacted_sst(const TxnLogPB_OpCompaction& op_compaction);
 
+    // A compaction of this publish skipped a lost segment, so the primary key index holds entries of rows that are
+    // gone. The publish drops the index instead of committing it. Kept out of the metadata: a publish on a BE that does
+    // not know such a field would clear it.
+    void mark_primary_index_needs_rebuild() { _primary_index_needs_rebuild = true; }
+    bool primary_index_needs_rebuild() const { return _primary_index_needs_rebuild; }
+    void clear_primary_index_needs_rebuild() { _primary_index_needs_rebuild = false; }
+
+    // Hands |sst|, a prebuilt index sstable of the txn log that this publish does not ingest, to vacuum. |base_version|:
+    // the base version of the publish. A retry can replay a version already written that references the file, so vacuum
+    // must keep it as long as a version from there on is retained.
+    void add_skipped_sst_to_orphans(const FileMetaPB& sst, int64_t base_version);
+
     // Mark Lake Compaction Rows Mapper file as orphan for deferred GC cleanup
     // WHY: lcrm files on remote storage must be cleaned up asynchronously to handle
     // distributed access patterns and potential failures gracefully.
@@ -239,6 +251,8 @@ private:
     RecoverFlag _recover_flag = RecoverFlag::OK;
     // Set by reset_delvecs_for_recover(): delvecs of the base version are discarded, see find_delvec().
     bool _delvecs_reset_by_recover = false;
+    // See mark_primary_index_needs_rebuild().
+    bool _primary_index_needs_rebuild = false;
     // Pending rowset data for batch processing
     PendingRowsetData _pending_rowset_data;
 };
